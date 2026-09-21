@@ -55,6 +55,19 @@ type tunDevice struct {
 	closeDone chan error
 	// readDone is notified when the read goroutine is done.
 	readDone chan struct{}
+	// closeOnce guards close, which is closed both when the device is
+	// superseded by a newer one and again during shutdown.
+	closeOnce sync.Once
+	// started reports whether readFrom and runDevice have been launched for
+	// this device. A device superseded before it reaches the head of the queue
+	// never starts, and so never writes closeDone or readDone.
+	started bool
+}
+
+// stop asks the device to stop. It is safe to call more than once: a device is
+// asked to stop when it is superseded, and again on shutdown.
+func (t *tunDevice) stop() {
+	t.closeOnce.Do(func() { close(t.close) })
 }
 
 type readRequest struct {
@@ -129,6 +142,7 @@ func (d *multiTUN) run() {
 				dev := devices[0]
 				readDone = dev.readDone
 				go d.readFrom(dev)
+				dev.started = true
 			}
 		case <-runDone:
 			// A device completed runDevice, replace it.
@@ -136,11 +150,19 @@ func (d *multiTUN) run() {
 				dev := devices[len(devices)-1]
 				runDone = dev.closeDone
 				go d.runDevice(dev)
+				dev.started = true
 			}
 		case <-d.shutdowns:
 			// Shut down all devices.
 			for _, dev := range devices {
-				close(dev.close)
+				dev.stop()
+				if !dev.started {
+					// No goroutines were ever launched for this device, so
+					// nothing will write closeDone or readDone. Close the
+					// underlying device directly rather than block forever.
+					dev.dev.Close()
+					continue
+				}
 				<-dev.closeDone
 				<-dev.readDone
 			}
@@ -149,6 +171,13 @@ func (d *multiTUN) run() {
 		case <-d.close:
 			var derr error
 			for _, dev := range devices {
+				if !dev.started {
+					// Never started, so nothing will write closeDone.
+					if err := dev.dev.Close(); err != nil {
+						derr = err
+					}
+					continue
+				}
 				if err := <-dev.closeDone; err != nil {
 					derr = err
 				}
@@ -159,7 +188,16 @@ func (d *multiTUN) run() {
 			if len(devices) > 0 {
 				// Ask the most recent device to stop.
 				prev := devices[len(devices)-1]
-				close(prev.close)
+				prev.stop()
+				if !prev.started {
+					// prev was superseded before it ever reached the head of
+					// the queue, so it has no goroutines. Promoting it later
+					// would start readFrom on a tunnel that no longer carries
+					// traffic and, since it is not closed on reconfig, never
+					// reaches EOF, stalling the read path for good. Drop it.
+					prev.dev.Close()
+					devices = devices[:len(devices)-1]
+				}
 			}
 			wrap := &tunDevice{
 				dev:       dev,
@@ -173,6 +211,7 @@ func (d *multiTUN) run() {
 				go d.readFrom(wrap)
 				runDone = wrap.closeDone
 				go d.runDevice(wrap)
+				wrap.started = true
 			}
 			devices = append(devices, wrap)
 		case m := <-d.mtus:
