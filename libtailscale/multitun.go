@@ -17,6 +17,16 @@ import (
 // underlying devices. This is necessary because Android VPN devices
 // have static configurations and wgengine.NewUserspaceEngine
 // assumes a single static tun.Device.
+//
+// At any time the newest device is the live one: Android routes the
+// VPN's traffic to it, and every other device in the queue has been
+// reset by the OS (interface DOWN, no packets will ever arrive on it)
+// the moment its successor was established. The run loop therefore
+// treats the newest device as the only one worth reading from or
+// writing to, and makes sure every superseded device is closed by the
+// loop itself, whether or not a goroutine was ever started for it. A
+// superseded device that is left open keeps a DOWN tunN interface alive
+// in the kernel, and a reader parked on it blocks forever.
 type multiTUN struct {
 	// devices is for adding new devices.
 	devices chan tun.Device
@@ -48,26 +58,51 @@ type multiTUN struct {
 }
 
 // tunDevice wraps and drives a single tun.Device.
+//
+// The reading and writing flags are owned by [multiTUN.run] and record
+// which goroutines are currently attached to the device. They decide who
+// is responsible for closing the underlying device: runDevice closes it on
+// exit, so while a writer is attached the loop only asks it to stop;
+// otherwise the loop closes the device directly, which also unblocks a
+// reader parked in Read on a DOWN interface.
 type tunDevice struct {
 	dev tun.Device
-	// close closes the device.
-	close     chan struct{}
+	// close is closed by stop to ask the goroutines to exit.
+	close chan struct{}
+	// closeDone is written by runDevice when it exits, carrying the
+	// result of closing the underlying device.
 	closeDone chan error
 	// readDone is notified when the read goroutine is done.
 	readDone chan struct{}
 	// closeOnce guards close, which is closed both when the device is
 	// superseded by a newer one and again during shutdown.
 	closeOnce sync.Once
-	// started reports whether readFrom and runDevice have been launched for
-	// this device. A device superseded before it reaches the head of the queue
-	// never starts, and so never writes closeDone or readDone.
-	started bool
+	// reading reports whether readFrom is running for this device.
+	reading bool
+	// writing reports whether runDevice is running for this device.
+	writing bool
 }
 
-// stop asks the device to stop. It is safe to call more than once: a device is
-// asked to stop when it is superseded, and again on shutdown.
+// stop asks the device's goroutines to stop. It is safe to call more
+// than once: a device is asked to stop when it is superseded, and again
+// on shutdown.
 func (t *tunDevice) stop() {
 	t.closeOnce.Do(func() { close(t.close) })
+}
+
+// stopped reports whether stop has been called.
+func (t *tunDevice) stopped() bool {
+	select {
+	case <-t.close:
+		return true
+	default:
+		return false
+	}
+}
+
+// idle reports whether no goroutine is attached to the device.
+func (t *tunDevice) idle() bool {
+	return !t.reading && !t.writing
 }
 
 type readRequest struct {
@@ -126,78 +161,126 @@ func (d *multiTUN) run() {
 		}
 	}()
 
+	// devices is the queue of underlying devices, oldest first. The last
+	// element is the live device.
 	var devices []*tunDevice
-	// readDone is the readDone channel of the device being read from.
-	var readDone chan struct{}
-	// runDone is the closeDone channel of the device being written to.
-	var runDone chan error
+	// reader and writer are the devices with a readFrom and a runDevice
+	// goroutine attached; readDone and runDone are their completion
+	// channels. Either may be nil while a goroutine is being replaced.
+	var (
+		reader   *tunDevice
+		readDone chan struct{}
+		writer   *tunDevice
+		runDone  chan error
+	)
+
+	// newest returns the live device, or nil if there is none.
+	newest := func() *tunDevice {
+		if len(devices) == 0 {
+			return nil
+		}
+		return devices[len(devices)-1]
+	}
+	startRead := func(dev *tunDevice) {
+		dev.reading = true
+		reader = dev
+		readDone = dev.readDone
+		go d.readFrom(dev)
+	}
+	startWrite := func(dev *tunDevice) {
+		dev.writing = true
+		writer = dev
+		runDone = dev.closeDone
+		go d.runDevice(dev)
+	}
+	// prune drops every superseded device that has no goroutine left,
+	// closing its underlying device so the kernel interface goes away.
+	// Closing is idempotent, so a device already closed by runDevice is
+	// fine to close again.
+	prune := func() {
+		kept := devices[:0]
+		for _, dev := range devices {
+			if dev.stopped() && dev.idle() {
+				dev.dev.Close()
+				continue
+			}
+			kept = append(kept, dev)
+		}
+		for i := len(kept); i < len(devices); i++ {
+			devices[i] = nil
+		}
+		devices = kept
+	}
+	// release stops dev and, if no writer will do it on exit, closes the
+	// underlying device now. Closing unblocks a reader parked in Read,
+	// which is the only way out of a Read on a DOWN interface.
+	release := func(dev *tunDevice) {
+		dev.stop()
+		if !dev.writing {
+			dev.dev.Close()
+		}
+	}
+
 	for {
 		select {
 		case <-readDone:
-			// The oldest device has reached EOF, replace it.
-			n := copy(devices, devices[1:])
-			devices = devices[:n]
-			if len(devices) > 0 {
-				// Start reading from the next device.
-				dev := devices[0]
-				readDone = dev.readDone
-				go d.readFrom(dev)
-				dev.started = true
+			// The reader's device is done: it was superseded and its
+			// underlying device was closed. Move reading to the live
+			// device, skipping anything superseded in between.
+			reader.reading = false
+			reader, readDone = nil, nil
+			prune()
+			if dev := newest(); dev != nil {
+				startRead(dev)
 			}
 		case <-runDone:
-			// A device completed runDevice, replace it.
-			if len(devices) > 0 {
-				dev := devices[len(devices)-1]
-				runDone = dev.closeDone
-				go d.runDevice(dev)
-				dev.started = true
+			// The writer's device is done and runDevice has closed it.
+			// Move writing to the live device.
+			writer.writing = false
+			writer, runDone = nil, nil
+			prune()
+			if dev := newest(); dev != nil {
+				startWrite(dev)
 			}
 		case <-d.shutdowns:
 			// Shut down all devices.
 			for _, dev := range devices {
-				dev.stop()
-				if !dev.started {
-					// No goroutines were ever launched for this device, so
-					// nothing will write closeDone or readDone. Close the
-					// underlying device directly rather than block forever.
-					dev.dev.Close()
-					continue
+				release(dev)
+				if dev.writing {
+					<-dev.closeDone
+					dev.writing = false
 				}
-				<-dev.closeDone
-				<-dev.readDone
+				if dev.reading {
+					<-dev.readDone
+					dev.reading = false
+				}
 			}
 			devices = nil
+			reader, readDone = nil, nil
+			writer, runDone = nil, nil
 			d.shutdownDone <- struct{}{}
 		case <-d.close:
 			var derr error
 			for _, dev := range devices {
-				if !dev.started {
-					// Never started, so nothing will write closeDone.
-					if err := dev.dev.Close(); err != nil {
+				release(dev)
+				if dev.writing {
+					if err := <-dev.closeDone; err != nil {
 						derr = err
 					}
 					continue
 				}
-				if err := <-dev.closeDone; err != nil {
+				if err := dev.dev.Close(); err != nil {
 					derr = err
 				}
 			}
 			d.closeErr <- derr
 			return
 		case dev := <-d.devices:
-			if len(devices) > 0 {
-				// Ask the most recent device to stop.
-				prev := devices[len(devices)-1]
-				prev.stop()
-				if !prev.started {
-					// prev was superseded before it ever reached the head of
-					// the queue, so it has no goroutines. Promoting it later
-					// would start readFrom on a tunnel that no longer carries
-					// traffic and, since it is not closed on reconfig, never
-					// reaches EOF, stalling the read path for good. Drop it.
-					prev.dev.Close()
-					devices = devices[:len(devices)-1]
-				}
+			// Android has already reset the previous interface; it will
+			// never carry traffic again. Ask its goroutines to stop and
+			// make sure it gets closed even if none were ever attached.
+			if prev := newest(); prev != nil {
+				release(prev)
 			}
 			wrap := &tunDevice{
 				dev:       dev,
@@ -205,26 +288,23 @@ func (d *multiTUN) run() {
 				closeDone: make(chan error),
 				readDone:  make(chan struct{}, 1),
 			}
-			if len(devices) == 0 {
-				// Start using this first device.
-				readDone = wrap.readDone
-				go d.readFrom(wrap)
-				runDone = wrap.closeDone
-				go d.runDevice(wrap)
-				wrap.started = true
-			}
 			devices = append(devices, wrap)
+			prune()
+			if reader == nil {
+				startRead(wrap)
+			}
+			if writer == nil {
+				startWrite(wrap)
+			}
 		case m := <-d.mtus:
 			r := mtuReply{mtu: defaultMTU}
-			if len(devices) > 0 {
-				dev := devices[len(devices)-1]
+			if dev := newest(); dev != nil {
 				r.mtu, r.err = dev.dev.MTU()
 			}
 			m <- r
 		case n := <-d.names:
 			var r nameReply
-			if len(devices) > 0 {
-				dev := devices[len(devices)-1]
+			if dev := newest(); dev != nil {
 				r.name, r.err = dev.dev.Name()
 			}
 			n <- r
@@ -248,18 +328,21 @@ func (d *multiTUN) readFrom(dev *tunDevice) {
 		case r := <-d.reads:
 			n, err := dev.dev.Read(r.slab, r.packets)
 			stop := false
-			if err != nil {
-				select {
-				case <-dev.close:
-					stop = true
-					err = nil
-				default:
-				}
+			if err != nil && dev.stopped() {
+				// The device was superseded and closed under us; this is
+				// not an error of the multiTUN, just the end of this
+				// device. Report an empty read and hand over.
+				stop = true
+				err = nil
 			}
 			r.reply <- ioReply{n, err}
 			if stop {
 				return
 			}
+		case <-dev.close:
+			// Superseded while idle: leave without touching the device so
+			// the request goes to the reader of the live device.
+			return
 		case <-d.close:
 			return
 		}
@@ -293,17 +376,38 @@ func (d *multiTUN) runDevice(dev *tunDevice) {
 		}()
 		for {
 			select {
-			case e := <-dev.dev.Events():
+			case e, ok := <-dev.dev.Events():
+				if !ok {
+					return
+				}
 				d.events <- e
 			case <-dev.close:
 				return
 			}
 		}
 	}()
+	warned := false
 	for {
 		select {
 		case w := <-d.writes:
 			n, err := dev.dev.Write(w.data, w.offset)
+			if err != nil {
+				// Android resets the old interface while establishing its
+				// successor, before this side has even been handed the new
+				// device, so writes to a device that is about to be
+				// superseded fail with EIO for a moment. The packet is lost
+				// either way, but callers such as netstack's injectToHost
+				// treat any error from the tun as fatal and stop forwarding
+				// for good, so report the packet as dropped rather than
+				// failing the multiTUN. Log once per device so a device that
+				// is genuinely broken still leaves a trace.
+				if !warned {
+					warned = true
+					name, _ := dev.dev.Name()
+					log.Printf("multiTUN: write to %s failed: %v; dropping (interface reset or superseded)", name, err)
+				}
+				n, err = 0, nil
+			}
 			w.reply <- ioReply{n, err}
 		case <-dev.close:
 			// Device closed.
